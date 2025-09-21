@@ -1,0 +1,124 @@
+# rule_based_fake_detector.py
+import re
+
+KEYWORDS = {
+    "sensational": ["shocking", "you won't believe", "miracle", "unbelievable", "breakthrough", "jaw-dropping"],
+    "clickbait": ["click here", "share this", "must see", "read more"],
+    "conspiracy": ["secret", "they don't want you to know", "hidden", "cover-up"]
+}
+
+def preprocess(text):
+    text = text.lower().strip()
+    text = re.sub(r'\s+', ' ', text)
+    return text
+
+def score_text(text):
+    text = preprocess(text)
+    score = 0
+    # keyword hits
+    for group, words in KEYWORDS.items():
+        for w in words:
+            if w in text:
+                score += 2
+    # exclamation marks
+    exclaims = text.count('!')
+    score += min(exclaims, 3)  # cap
+    # all-caps words
+    words = text.split()
+    all_caps_count = sum(1 for w in words if w.isupper() and len(w) > 1)
+    score += all_caps_count
+    # short text (headlines) get small boost for suspicion if sensational words present
+    if len(text.split()) < 8 and any(w in text for group in KEYWORDS.values() for w in group):
+        score += 1
+    return score
+
+def predict(text, threshold=3):
+    s = score_text(text)
+    label = "Fake" if s >= threshold else "Real"
+    return {"label": label, "score": s}
+
+if __name__ == "__main__":
+    examples = [
+        "SHOCKING: You won't believe what this celebrity did!",
+        "Government passes new tax reform after long debate",
+        "Miracle cure for diabetes?! Click here to learn more!"
+    ]
+    for ex in examples:
+        print(ex, "->", predict(ex))
+# fake_news_ml.py
+import pandas as pd
+import numpy as np
+import re
+import joblib
+from sklearn.model_selection import train_test_split, GridSearchCV
+from sklearn.feature_extraction.text import TfidfVectorizer
+from sklearn.linear_model import LogisticRegression
+from sklearn.metrics import classification_report, accuracy_score, confusion_matrix
+
+# --- Simple preprocess ---
+def clean_text(s):
+    if pd.isna(s):
+        return ""
+    s = s.lower()
+    s = re.sub(r'http\S+', '', s)  # remove urls
+    s = re.sub(r'[^a-z0-9\s]', ' ', s)
+    s = re.sub(r'\s+', ' ', s).strip()
+    return s
+
+# --- Load data (adjust file path and columns) ---
+df = pd.read_csv("news.csv")  # expected columns: 'title' or 'text' and 'label'
+# If dataset has 'title' and 'text', combine:
+if 'title' in df.columns and 'text' in df.columns:
+    df['content'] = (df['title'].fillna('') + ' ' + df['text'].fillna('')).astype(str)
+elif 'text' in df.columns:
+    df['content'] = df['text'].astype(str)
+else:
+    df['content'] = df.iloc[:,0].astype(str)  # fallback
+
+df['content'] = df['content'].apply(clean_text)
+df = df.dropna(subset=['label'])
+
+# Map labels to binary if necessary
+# assumes label values like 'REAL'/'FAKE' or 1/0
+label_map = {}
+if df['label'].dtype == object:
+    unique = df['label'].unique()
+    # naive map: take first unique as real vs fake — better to inspect actual labels
+    # Here we try common names:
+    if set(['REAL','FAKE']).issubset(set([str(u).upper() for u in unique])):
+        df['label_bin'] = df['label'].apply(lambda x: 1 if str(x).upper()=='REAL' else 0)
+    else:
+        # fallback: map first label to 0, others to 1
+        mapping = {unique[0]: 0}
+        for u in unique[1:]:
+            mapping[u] = 1
+        df['label_bin'] = df['label'].map(mapping)
+else:
+    df['label_bin'] = df['label'].astype(int)
+
+X = df['content']
+y = df['label_bin']
+
+# --- Split ---
+X_train, X_test, y_train, y_test = train_test_split(X, y, test_size=0.2, random_state=42, stratify=y)
+
+# --- Vectorize ---
+vectorizer = TfidfVectorizer(max_features=20000, ngram_range=(1,2), stop_words='english')
+X_train_tfidf = vectorizer.fit_transform(X_train)
+X_test_tfidf = vectorizer.transform(X_test)
+
+# --- Train model ---
+clf = LogisticRegression(max_iter=1000, class_weight='balanced')
+clf.fit(X_train_tfidf, y_train)
+
+# --- Evaluate ---
+y_pred = clf.predict(X_test_tfidf)
+print("Accuracy:", accuracy_score(y_test, y_pred))
+print(classification_report(y_test, y_pred))
+print("Confusion matrix:\n", confusion_matrix(y_test, y_pred))
+
+# --- Save artifacts ---
+joblib.dump(vectorizer, "tfidf_vectorizer.joblib")
+joblib.dump(clf, "logreg_fake_news.joblib")
+print("Saved vectorizer and model.")
+
